@@ -648,6 +648,7 @@ function pickVoice(l){
 }
 const isRu = s => (s.match(/[ыэъё]/gi) || []).length > (s.match(/[әіңғүұқөһ]/gi) || []).length;
 function speak(text){
+  lastSaid = text; saidAt = performance.now();
   return new Promise(resolve => {
     if (!("speechSynthesis" in window) || !text) return resolve();
     speechSynthesis.cancel();
@@ -656,7 +657,7 @@ function speak(text){
     const l = isRu(text) ? "ru" : lang;
     setState("speaking"); speakingSince = performance.now();
     const next = () => {
-      if (!active || i >= chunks.length) { speakingSince = 0; return resolve(); }
+      if (!active || i >= chunks.length) { speakingSince = 0; saidAt = performance.now(); return setTimeout(resolve, 700); }
       const u = new SpeechSynthesisUtterance(chunks[i++].trim());
       const v = pickVoice(l); if (v) { u.voice = v; u.lang = v.lang; } else u.lang = l === "ru" ? "ru-RU" : "kk-KZ";
       u.rate = 1; u.pitch = 1.08;
@@ -669,7 +670,17 @@ function speak(text){
 }
 
 // ================= Listening: browser speech recognition =================
-let rec = null;
+let rec = null, lastSaid = "", saidAt = 0;
+const words = s => s.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, " ").split(/\s+/).filter(w => w.length > 2);
+function isEcho(txt){
+  if (performance.now() - saidAt > 20000) return false;
+  const w = words(txt); if (!w.length) return true;
+  const said = new Set(words(lastSaid));
+  const stem = x => x.slice(0, 5);
+  const saidStems = new Set([...said].map(stem));
+  const hit = w.filter(x => said.has(x) || saidStems.has(stem(x))).length;
+  return hit / w.length >= 0.6;
+}
 function listen(){
   if (!active || busy || !SR) { if (active && !busy) setState("listening"); return; }
   rec = new SR(); rec.lang = lang === "ru" ? "ru-RU" : "kk-KZ"; rec.interimResults = true; rec.continuous = false; rec.maxAlternatives = 1;
@@ -685,7 +696,7 @@ function listen(){
       showHelp(`<b>Микрофонға рұқсат жоқ.</b><br>Мекенжай жолындағы 🔒 белгісін басып, <i>Микрофон → Рұқсат ету</i> таңдаңыз да, бетті жаңартыңыз. Немесе сұрақты жазып жіберіңіз.`);
     }
   };
-  rec.onend = () => { rec = null; const txt = finalText.trim(); if (txt) handleUser(txt); else if (active && !busy) setTimeout(listen, 250); };
+  rec.onend = () => { rec = null; const txt = finalText.trim(); if (txt && !isEcho(txt)) handleUser(txt); else if (active && !busy) setTimeout(listen, 250); };
   setState("listening");
   try { rec.start(); } catch { setTimeout(listen, 500); }
 }
