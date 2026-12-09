@@ -489,17 +489,7 @@ document.querySelectorAll(".lang button").forEach(b => b.onclick = () => {
   if (rec) { try { rec.stop(); } catch {} }
 });
 
-// ---- mouth movement while the browser voice speaks (synthetic speech envelope)
 let speakingSince = 0, burst = 0;
-Expr.S.audio = () => {
-  if (!speakingSince) return null;
-  const s = (performance.now() - speakingSince) / 1000;
-  burst *= 0.92;
-  const syl = Math.max(0, Math.sin(s * 2 * Math.PI * 3.4) * .55 + Math.sin(s * 2 * Math.PI * 1.3 + 1) * .35 + .25);
-  const vol = Math.min(.4, syl * .3 + burst * .15);
-  const ph = Math.floor(s * 3.4) % 5;
-  return { vol, low: [.7, .3, .5, .8, .2][ph], mid: .5, high: [.2, .7, .4, .1, .8][ph] };
-};
 const inFrame = (() => { try { return window.self !== window.top; } catch { return true; } })();
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 if (!SR) showHelp(`<b>Бұл браузер дауысты танымайды.</b><br>Chrome немесе Edge-те ашыңыз. Әзірге сұрақты жазып жібере аласыз — Самал дауыспен жауап береді.`);
@@ -633,7 +623,58 @@ async function askGemini(userText){
   throw new Error("Gemini жауап бермеді");
 }
 
-// ================= Speaking: browser voice =================
+// ================= Speaking: Gemini voice "Aoede" (fallback: Edge natural voice → browser voice) =================
+const TTS_MODEL = "gemini-3.1-flash-tts-preview", TTS_VOICE = "Aoede";
+let actx = null, analyser = null, freq = null, curSrc = null, ttsDownUntil = 0;
+function unlockAudio(){
+  try {
+    if (!actx) { actx = new (window.AudioContext || window.webkitAudioContext)(); analyser = actx.createAnalyser(); analyser.fftSize = 512; analyser.connect(actx.destination); freq = new Uint8Array(analyser.frequencyBinCount); }
+    if (actx.state === "suspended") actx.resume();
+  } catch {}
+  if ("speechSynthesis" in window) { const u = new SpeechSynthesisUtterance(" "); u.volume = 0; speechSynthesis.speak(u); }
+}
+// real lip-sync from the playing audio; synthetic envelope for browser voices
+const synthAudio = () => {
+  const s = (performance.now() - speakingSince) / 1000; burst *= 0.92;
+  const syl = Math.max(0, Math.sin(s * 2 * Math.PI * 3.4) * .55 + Math.sin(s * 2 * Math.PI * 1.3 + 1) * .35 + .25);
+  const ph = Math.floor(s * 3.4) % 5;
+  return { vol: Math.min(.4, syl * .3 + burst * .15), low: [.7, .3, .5, .8, .2][ph], mid: .5, high: [.2, .7, .4, .1, .8][ph] };
+};
+Expr.S.audio = () => {
+  if (curSrc && analyser) {
+    analyser.getByteFrequencyData(freq);
+    const n = freq.length, avg = (a, b) => { let s = 0; for (let i = a; i < b; i++) s += freq[i]; return s / Math.max(1, b - a) / 255; };
+    const low = avg(2, 12), mid = avg(12, 40), high = avg(40, 110);
+    return { vol: Math.min(.45, (low * .5 + mid * .8 + high * .4) * .55), low, mid, high };
+  }
+  return speakingSince ? synthAudio() : null;
+};
+function pcmToBuffer(b64, mime){
+  const rate = +(String(mime).match(/rate=(\d+)/)?.[1] || 24000);
+  const bin = atob(b64), n = bin.length >> 1, buf = actx.createBuffer(1, n, rate), ch = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) { let v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8); if (v > 32767) v -= 65536; ch[i] = v / 32768; }
+  return buf;
+}
+async function geminiVoice(text){
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 12000);
+  try {
+    const r = await fetch(`${PROXY}?model=${TTS_MODEL}`, { signal: ctl.signal, method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contents: [{ parts: [{ text }] }], generationConfig: { responseModalities: ["AUDIO"],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: TTS_VOICE } } } } }) });
+    const j = await r.json();
+    const p = j.candidates?.[0]?.content?.parts?.find(x => x.inlineData)?.inlineData;
+    if (!p) { if (r.status === 429) ttsDownUntil = performance.now() + 60000; return null; }
+    return pcmToBuffer(p.data, p.mimeType);
+  } catch { return null; } finally { clearTimeout(timer); }
+}
+function playBuffer(buf){
+  return new Promise(res => {
+    const s = actx.createBufferSource(); s.buffer = buf; s.connect(analyser); curSrc = s;
+    s.onended = () => { if (curSrc === s) curSrc = null; res(); };
+    s.start();
+  });
+}
+// --- browser voices (Edge "Online (Natural)" first: Aigul / Svetlana)
 let voices = [];
 const loadVoices = () => { voices = speechSynthesis.getVoices(); };
 if ("speechSynthesis" in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
@@ -641,33 +682,55 @@ function pickVoice(l){
   const want = l === "ru" ? ["ru"] : ["kk", "ru"];
   for (const w of want) {
     const v = voices.filter(v => v.lang.toLowerCase().startsWith(w));
-    const fem = v.find(v => /female|жен|milena|irina|svetlana|dariya|aigul|google/i.test(v.name));
-    if (v.length) return fem || v[0];
+    if (!v.length) continue;
+    return v.find(v => /online|natural/i.test(v.name) && /aigul|svetlana|dariya|female/i.test(v.name))
+        || v.find(v => /online|natural/i.test(v.name))
+        || v.find(v => /female|жен|milena|irina|svetlana|dariya|aigul|google/i.test(v.name)) || v[0];
   }
   return null;
 }
-const isRu = s => (s.match(/[ыэъё]/gi) || []).length > (s.match(/[әіңғүұқөһ]/gi) || []).length;
-function speak(text){
-  lastSaid = text; saidAt = performance.now();
+function browserSay(text, l){
   return new Promise(resolve => {
-    if (!("speechSynthesis" in window) || !text) return resolve();
-    speechSynthesis.cancel();
-    const chunks = text.match(/[^.!?…]+[.!?…]*/g) || [text];
-    let i = 0;
-    const l = isRu(text) ? "ru" : lang;
-    setState("speaking"); speakingSince = performance.now();
+    if (!("speechSynthesis" in window)) return resolve();
+    const chunks = text.match(/[^.!?…]+[.!?…]*/g) || [text]; let i = 0;
     const next = () => {
-      if (!active || i >= chunks.length) { speakingSince = 0; saidAt = performance.now(); return setTimeout(resolve, 700); }
+      if (!active || i >= chunks.length) return resolve();
       const u = new SpeechSynthesisUtterance(chunks[i++].trim());
       const v = pickVoice(l); if (v) { u.voice = v; u.lang = v.lang; } else u.lang = l === "ru" ? "ru-RU" : "kk-KZ";
-      u.rate = 1; u.pitch = 1.08;
-      u.onboundary = () => { burst = 1; };
-      u.onend = next; u.onerror = next;
+      u.rate = 1; u.pitch = 1.05; u.onboundary = () => { burst = 1; }; u.onend = next; u.onerror = next;
       speechSynthesis.speak(u);
     };
     next();
   });
 }
+const isRu = s => (s.match(/[ыэъё]/gi) || []).length > (s.match(/[әіңғүұқөһ]/gi) || []).length;
+async function speak(text){
+  if (!text) return;
+  lastSaid = text; saidAt = performance.now();
+  try { speechSynthesis.cancel(); } catch {}
+  const l = isRu(text) ? "ru" : lang;
+  // split into ≤2 parts and synthesise them in parallel, so the first one starts sooner
+  const sent = text.match(/[^.!?…]+[.!?…]*/g) || [text];
+  const parts = sent.length > 2 ? [sent.slice(0, 1).join(" "), sent.slice(1).join(" ")] : [text];
+  let usedGemini = false;
+  if (actx && performance.now() > ttsDownUntil) {
+    const jobs = parts.map(p => geminiVoice(p.trim()));
+    const first = await jobs[0];
+    if (first) {
+      usedGemini = true;
+      setState("speaking"); speakingSince = performance.now();
+      if (active) await playBuffer(first);
+      for (let k = 1; k < jobs.length && active; k++) {
+        const b = await jobs[k];
+        if (b) await playBuffer(b); else { speakingSince = performance.now(); await browserSay(parts[k], l); }
+      }
+    }
+  }
+  if (!usedGemini && active) { setState("speaking"); speakingSince = performance.now(); await browserSay(text, l); }
+  speakingSince = 0; curSrc = null; saidAt = performance.now();
+  await new Promise(r => setTimeout(r, 700));
+}
+function stopVoice(){ try { curSrc?.stop(); } catch {} curSrc = null; try { speechSynthesis.cancel(); } catch {} speakingSince = 0; }
 
 // ================= Listening: browser speech recognition =================
 let rec = null, lastSaid = "", saidAt = 0;
@@ -719,12 +782,12 @@ async function handleUser(text, shown = text){
   }
   if (active) listen(); else setState("idle");
 }
-function endUI(){ $("start").disabled = false; $("stop").disabled = true; speakingSince = 0; setState("idle"); }
+function endUI(){ $("start").disabled = false; $("stop").disabled = true; stopVoice(); setState("idle"); }
 
 async function startLesson(){
   if (active) { if (pendingTopic) { const p = pendingTopic; pendingTopic = null; handleUser(p, "📚 " + p.replace("[Тақырып таңдалды] ", "")); } return; }
   active = true; $("start").disabled = true; $("stop").disabled = false;
-  if ("speechSynthesis" in window) { const u = new SpeechSynthesisUtterance(" "); u.volume = 0; speechSynthesis.speak(u); } // unlock audio on mobile
+  unlockAudio(); // must run inside the click, so phones allow sound
   if (pendingTopic) { const p = pendingTopic; pendingTopic = null; return handleUser(p, "📚 " + p.replace("[Тақырып таңдалды] ", "")); }
   const hello = lang === "ru" ? "Здравствуйте! Я Самал — ваш учитель информатики и искусственного интеллекта. Как вас зовут и в каком вы классе?"
                               : "Сәлеметсіз бе! Мен Самалмын — информатика және жасанды интеллект пәнінің мұғаліміңізбін. Атыңыз кім және нешінші сыныпта оқисыз?";
@@ -733,11 +796,12 @@ async function startLesson(){
   listen();
 }
 $("start").onclick = () => startLesson();
-$("stop").onclick = () => { active = false; busy = false; try { rec?.abort(); } catch {} try { speechSynthesis.cancel(); } catch {} endUI(); };
+$("stop").onclick = () => { active = false; busy = false; try { rec?.abort(); } catch {} stopVoice(); endUI(); };
 $("ask").onsubmit = e => {
   e.preventDefault(); const v = $("askText").value.trim(); if (!v) return; $("askText").value = "";
+  unlockAudio();
   if (!active) { active = true; $("start").disabled = true; $("stop").disabled = false; }
-  try { rec?.abort(); } catch {} try { speechSynthesis.cancel(); } catch {}
+  try { rec?.abort(); } catch {} stopVoice();
   handleUser(v);
 };
 </script>
