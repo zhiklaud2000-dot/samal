@@ -624,7 +624,8 @@ async function askGemini(userText){
 }
 
 // ================= Speaking: Gemini voice "Aoede" (fallback: Edge natural voice → browser voice) =================
-const TTS_MODEL = "gemini-3.1-flash-tts-preview", TTS_VOICE = "Aoede";
+const TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"], TTS_VOICE = "Aoede";
+const ttsDown = {};   // model -> time until which it is skipped (free quota: ~10 requests/day each)
 let actx = null, analyser = null, freq = null, curSrc = null, ttsDownUntil = 0;
 function unlockAudio(){
   try {
@@ -656,16 +657,21 @@ function pcmToBuffer(b64, mime){
   return buf;
 }
 async function geminiVoice(text){
-  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 12000);
-  try {
-    const r = await fetch(`${PROXY}?model=${TTS_MODEL}`, { signal: ctl.signal, method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ contents: [{ parts: [{ text }] }], generationConfig: { responseModalities: ["AUDIO"],
-        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: TTS_VOICE } } } } }) });
-    const j = await r.json();
-    const p = j.candidates?.[0]?.content?.parts?.find(x => x.inlineData)?.inlineData;
-    if (!p) { if (r.status === 429) ttsDownUntil = performance.now() + 60000; return null; }
-    return pcmToBuffer(p.data, p.mimeType);
-  } catch { return null; } finally { clearTimeout(timer); }
+  for (const model of TTS_MODELS) {
+    if ((ttsDown[model] || 0) > Date.now()) continue;
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const r = await fetch(`${PROXY}?model=${model}`, { signal: ctl.signal, method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ contents: [{ parts: [{ text }] }], generationConfig: { responseModalities: ["AUDIO"],
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: TTS_VOICE } } } } }) });
+      const j = await r.json();
+      const p = j.candidates?.[0]?.content?.parts?.find(x => x.inlineData)?.inlineData;
+      if (p) return pcmToBuffer(p.data, p.mimeType);
+      const msg = JSON.stringify(j.error || "");
+      ttsDown[model] = Date.now() + (r.status === 429 && /per.?day|daily|PerDay|quota/i.test(msg) ? 3600e3 : r.status === 429 ? 60e3 : 6 * 3600e3);
+    } catch { ttsDown[model] = Date.now() + 60e3; } finally { clearTimeout(timer); }
+  }
+  return null;
 }
 function playBuffer(buf){
   return new Promise(res => {
@@ -713,7 +719,7 @@ async function speak(text){
   const sent = text.match(/[^.!?…]+[.!?…]*/g) || [text];
   const parts = sent.length > 2 ? [sent.slice(0, 1).join(" "), sent.slice(1).join(" ")] : [text];
   let usedGemini = false;
-  if (actx && performance.now() > ttsDownUntil) {
+  if (actx && TTS_MODELS.some(m => (ttsDown[m] || 0) <= Date.now())) {
     const jobs = parts.map(p => geminiVoice(p.trim()));
     const first = await jobs[0];
     if (first) {
